@@ -177,11 +177,12 @@ itself and logs `backup_without_server`; an agent node it cannot reach over SSH 
 `/var/lib/carrel` is owned by `carrel:carrel`;
 `/etc/carrel/config.json` is `root:carrel` mode 0640; `node_key` and `service_key` are owned by `carrel`, mode 0600.
 
-CT 100 has 2 SSH keys. `node_key` reaches `node-agent.py` on nodes that still use SSH.
+CT 100 has up to 2 SSH keys. `node_key` reaches `node-agent.py` on nodes that still use SSH, and
+exists only while one does (see "The node key" below).
 `service_key` reaches the 3 forced commands outside the nodes: `gateway-sync.py` in CT 101,
 `jump-sync.py` in CT 102 and `backup-target.py` on the backup host. `configure-nodes.py` makes
-`service_key` and installs it in CT 101 and CT 102 beside `node_key`, so a failed deploy that puts
-back the older `ssh_config` still reaches them; the `node_key` lines go with #604. It does not reach
+`service_key` and installs it in CT 101 and CT 102 beside `node_key` while that exists, so a failed
+deploy that puts back the older `ssh_config` still reaches them. It does not reach
 the backup host. There, ssh offers `node_key` first, so a backup that lands does not prove the
 `service_key` line works. Move the backup host in this order:
 
@@ -284,10 +285,30 @@ To move another node to the agent, after the first exit node runs it:
    and fails loudly without it.
 3. Check it as above, on that node.
 
-To go back to SSH, remove the node from `agent_nodes` and deploy again: the node's entry loses
+To go back to SSH, remove the node from `agent_nodes`, and from `agent_identity.certificate_nodes`
+if it is there, in the same edit, and deploy again: the node's entry loses
 its transport, `config.json` loses the listener keys, and the agent stops after the health
-check. The CA, the token and the certificate files stay, so moving back needs no new ones. The SSH key line stays in both modes until #604, so either
-transport works at any time.
+check. The CA, the token and the certificate files stay, so moving back needs no new ones.
+
+The node key. While any node uses SSH, the deploy keeps `/etc/carrel/node_key` in CT 100, its
+`node-agent.py` line in the cluster-wide `authorized_keys`, and its lines in CT 101 and CT 102.
+Once every node is in `agent_nodes` and on the agent in `config.json`, the deploy removes them
+last, after the control plane is healthy and every agent has connected
+(`configure-nodes.py --retire-node-key`, which prints `{"node_key": "removed"}`). It changes
+nothing until the gateway and the jump host answer with `service_key` alone. The
+`IdentityFile /etc/carrel/node_key` line under `Host *` in `/etc/carrel/ssh_config` stays: ssh
+skips a missing file, and a release from before #604 needs the line when it makes a new key.
+
+Move the backup host to `service_key` first (above): the deploy does not check it. From then on:
+
+- A node whose agent is not polling has no console and no jobs until it polls again. Root SSH
+  with your own key or a lab certificate is the way in.
+- `carrel -backup` without the running service saves no node files, and logs
+  `backup_complete_without_nodes`.
+- To put a node back on SSH, remove it from `agent_nodes`, and from
+  `agent_identity.certificate_nodes` if it is there, in the same edit, and deploy: the deploy makes
+  a new key and writes the lines again before the control plane starts. A rollback, or a deploy of
+  a release from before #604, does the same.
 
 Consoles (`machine_console_url`) go through the agent too, once the agent says it can stream: its
 claims carry `capabilities: ["stream"]`, and `node_list` shows them under `agent`. The claim hands

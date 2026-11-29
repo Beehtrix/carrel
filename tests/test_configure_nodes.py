@@ -1270,3 +1270,168 @@ def test_a_release_replaced_under_the_same_version_is_installed(tmp_path):
     assert result.returncode == 0, result.stderr
     assert (lib / "snap/1.0.0/plugin").read_bytes() == b"#!/bin/sh\necho fixed\n"
     assert "try-restart carrel-plugin-snap.service" in calls
+
+
+def test_ssh_config_keeps_the_node_key_line_for_older_releases():
+    # A release from before #604 keeps "Host *" as it finds it, so the line
+    # stays after the key goes: ssh skips a missing file (#604 review).
+    module = load("configure-nodes.py")
+    nodes = module.targets(SITE, "carrel01")
+    infra = [*nodes, module.GATEWAY, module.BACKUP]
+    legacy = "Host *\n  User root\n  IdentityFile /etc/carrel/node_key\n  IdentitiesOnly yes\n"
+    config = module.ssh_config(legacy, infra)
+    assert config.count("  IdentityFile /etc/carrel/node_key\n") == 1
+    assert module.ssh_config(config, infra) == config
+
+
+def test_no_node_agent_line_once_every_node_uses_the_agent():
+    module = load("configure-nodes.py")
+    line = module.authorized_line(KEY, "192.168.19.101")
+    existing = "ssh-ed25519 ADMIN admin\n" + line + "\n"
+    assert module.merge_authorized(existing, None, KEY) == "ssh-ed25519 ADMIN admin\n"
+
+
+SSH_CONFIG = (
+    "Host *\n  User root\n  IdentityFile /etc/carrel/node_key\n  IdentitiesOnly yes\n"
+    "# carrel nodes begin\nHost carrel-gateway\n  HostName 10.200.0.2\n"
+    "  IdentityFile /etc/carrel/service_key\n# carrel nodes end\n"
+)
+
+
+def retire_fakes(monkeypatch, tmp_path, site, live=None, answers=None):
+    """answers: per ssh call, whether the host answers ok; default always."""
+    module = load("configure-nodes.py")
+    monkeypatch.setattr(module.socket, "gethostname", lambda: "carrel01")
+    monkeypatch.setattr(module, "SITE", tmp_path / "site.json")
+    module.SITE.write_text(json.dumps(site))
+    monkeypatch.setattr(module, "AUTHORIZED", tmp_path / "authorized_keys")
+    module.AUTHORIZED.write_text(
+        "ssh-ed25519 ADMIN admin\n" + module.authorized_line(KEY, "192.168.19.101") + "\n"
+    )
+    names = [n["name"] for n in module.targets(site, "carrel01")]
+    live = live if live is not None else [{"name": n, "transport": "agent"} for n in names]
+    state = {
+        "key": True,
+        "ssh_config": SSH_CONFIG,
+        "probe": None,
+        "101": f'from="10.200.0.3",restrict,command="{module.GATEWAY_SYNC}" ssh-ed25519 SERVICE\n'
+        f'from="10.200.0.3",restrict,command="{module.GATEWAY_SYNC}" {KEY} root@ct100\n',
+        "102": f'from="10.200.0.3",restrict,command="{module.JUMP_SYNC}" ssh-ed25519 SERVICE\n'
+        f'from="10.200.0.3",restrict,command="{module.JUMP_SYNC}" {KEY}\n',
+    }
+    answers = list(answers or [])
+    order = []
+
+    def ct(*args, input=None):
+        command = " ".join(args)
+        if command.startswith("sh -c test -f"):
+            return "yes\n" if state["key"] else ""
+        if args == ("cat", "/etc/carrel/config.json"):
+            return json.dumps({"nodes": live})
+        if args == ("cat", module.NODE_KEY + ".pub"):
+            return KEY + " root@ct100\n"
+        if args == ("cat", "/etc/carrel/ssh_config"):
+            return state["ssh_config"]
+        if "ssh_config.retire" in command and args[0] == "sh":
+            state["probe"] = input
+            return ""
+        if args[:2] == ("ssh", "-F"):
+            config = state["probe"] if args[2].endswith(".retire") else state["ssh_config"]
+            order.append(f"check {args[-1]} {'probe' if args[2].endswith('.retire') else 'live'}")
+            assert "node_key" not in config or not args[2].endswith(".retire")
+            if answers and not answers.pop(0):
+                raise SystemExit("ssh failed")
+            return json.dumps({"ok": True})
+        if args[0] == "rm":
+            if module.NODE_KEY in args:
+                order.append("rm key")
+                state["key"] = False
+            return ""
+        raise AssertionError(args)
+
+    def run(*args, input=None):
+        container = args[2]
+        if "cat /root/.ssh/authorized_keys" in args[-1]:
+            return state[container]
+        order.append("drop " + container)
+        state[container] = input
+        return ""
+
+    monkeypatch.setattr(module, "ct", ct)
+    monkeypatch.setattr(module, "run", run)
+    return module, state, order
+
+
+ALL_AGENT = {**SITE, "agent_nodes": ["carrel01", "carrel02", "carrel03", "carrel04"], "ssh_jump": True}
+
+
+def test_retiring_the_node_key_probes_first_and_removes_it_last(monkeypatch, tmp_path):
+    module, state, order = retire_fakes(monkeypatch, tmp_path, ALL_AGENT)
+    assert module.retire_node_key() == {"node_key": "removed"}
+    assert order == [
+        "check carrel-gateway probe",
+        "check carrel-jump probe",
+        "drop 101",
+        "drop 102",
+        "check carrel-gateway live",
+        "check carrel-jump live",
+        "rm key",
+    ]
+    # ssh_config keeps its line; the key is gone from every authorized_keys.
+    assert state["ssh_config"] == SSH_CONFIG
+    assert KEY.split()[1] not in state["101"] and "ssh-ed25519 SERVICE" in state["101"]
+    assert KEY.split()[1] not in state["102"] and "ssh-ed25519 SERVICE" in state["102"]
+    assert module.AUTHORIZED.read_text() == "ssh-ed25519 ADMIN admin\n"
+    assert module.retire_node_key() == {"node_key": "absent"}
+
+
+def test_a_failed_service_key_probe_changes_nothing(monkeypatch, tmp_path):
+    module, state, order = retire_fakes(monkeypatch, tmp_path, ALL_AGENT, answers=[True, False])
+    with pytest.raises(
+        SystemExit, match="carrel-jump did not answer with the service key alone; the node key is kept"
+    ):
+        module.retire_node_key()
+    assert order == ["check carrel-gateway probe", "check carrel-jump probe"]
+    assert state["key"] and KEY.split()[1] in state["101"] and KEY.split()[1] in state["102"]
+    assert KEY in module.AUTHORIZED.read_text()
+
+
+def test_the_node_key_stays_while_a_node_uses_ssh(monkeypatch, tmp_path):
+    site = {**SITE, "agent_nodes": ["carrel01", "carrel02", "carrel03"]}
+    module, state, order = retire_fakes(monkeypatch, tmp_path, site)
+    assert module.retire_node_key() == {"node_key": "kept"} and order == []
+    # The site file says agent, but the running control plane still uses SSH for one.
+    live = [{"name": n, "transport": "agent"} for n in ("carrel01", "carrel02", "carrel03")]
+    module, state, order = retire_fakes(monkeypatch, tmp_path, ALL_AGENT, live=[*live, {"name": "carrel04"}])
+    assert module.retire_node_key() == {"node_key": "kept"} and order == []
+    assert state["key"] and KEY in module.AUTHORIZED.read_text()
+
+
+def test_a_deploy_retires_the_node_key_after_the_agents_and_a_rollback_does_not():
+    source = (ROOT / "scripts/install-control.py").read_text()
+    deploy = source.index("    agents(stage)\n")
+    assert source.index('"--retire-node-key"') > deploy
+    assert (
+        "--retire-node-key" not in source[source.index("def agents(") : source.index("def previous_stage(")]
+    )
+
+
+def test_the_probe_drops_every_spelling_of_the_node_key(monkeypatch, tmp_path):
+    module, state, _ = retire_fakes(monkeypatch, tmp_path, ALL_AGENT)
+    state["ssh_config"] = SSH_CONFIG.replace(
+        "  IdentityFile /etc/carrel/node_key\n",
+        '  identityfile="/etc/carrel/node_key"\n  IdentityFile=/etc/carrel/node_key\n',
+    )
+    assert module.retire_node_key() == {"node_key": "removed"}
+    assert "node_key" not in state["probe"]
+
+
+def test_a_failed_check_after_the_drop_puts_the_lines_back(monkeypatch, tmp_path):
+    module, state, _ = retire_fakes(monkeypatch, tmp_path, ALL_AGENT, answers=[True, True, False])
+    before = (state["101"], state["102"])
+    with pytest.raises(
+        SystemExit, match="carrel-gateway did not answer after its node-key line went; the node key is kept"
+    ):
+        module.retire_node_key()
+    assert (state["101"], state["102"]) == before
+    assert state["key"] and KEY in module.AUTHORIZED.read_text()
