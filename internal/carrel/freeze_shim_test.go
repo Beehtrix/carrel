@@ -79,6 +79,10 @@ func freezeLegacy(r D, target string) []D {
 // while: running, with progress; the get after it runs the legacy actions.
 var shimRunning bool
 
+// shimRefuses makes the shim answer a start it returns true for as a plugin
+// that refuses it before it ran (an older plugin on that node).
+var shimRefuses func(r D, target string) bool
+
 // shimPassUnverified lets the shim pass a succeeded freeze whose backup is not
 // verified through to the core, as a plugin could report one, so the core's own
 // check of backup.verification is tested.
@@ -88,6 +92,9 @@ var shimPassUnverified bool
 // legacy actions: done at once, failed on the first error.
 func freezeShim(r D, target string, handle func(D) (any, error)) (any, error) {
 	key := r["idempotency_key"]
+	if r["call"] == "start" && shimRefuses != nil && shimRefuses(r, target) {
+		return nil, Failure{D{"ok": false, "error": D{"code": "backend_unavailable", "backend_code": "plugin_refused"}}}
+	}
 	if shimRunning && r["call"] == "start" {
 		return D{"idempotency_key": key, "state": "running", "done": false, "progress": 10, "message": "working"}, nil
 	}
