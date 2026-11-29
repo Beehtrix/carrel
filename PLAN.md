@@ -435,8 +435,8 @@ snapshot space (200 GiB) retain their existing defaults. A machine created with
 | Memory ratio | The ratio stays at 1 (owner decision on #290): admission reserves all assigned memory and no ratio above 1 is set. Resident memory is about 75 percent of assigned, a node has no swap, and a balloon target below the guest's working set kills processes. So there are no burstable or guaranteed classes, no floor-based admission and no reclaim loop; the experiment is in #290 |
 | Memory measurement | VMs keep the balloon device (2026-11-17): the guest reports what it needs, and returns freed pages to the node. Nothing shrinks a machine, and admission still reserves all assigned RAM. Each node's sum of assigned and needed memory is recorded (section 9.1); a memory ratio is set only from that record. Machines created earlier get the device at their next cold boot or reboot through `machine_power`, and a machine thawed from an older backup gets it at the restore |
 | Disk admission | Allocated disk at most 1.5 times the pool: volumes at their declared size, snapshots at the bytes they hold (2026-11-17; a node that does not measure them counts each at the size of its disk). A snapshot whose disk would not fit in the node's physical headroom is refused |
-| Snapshot quota | `snapshot_gb` is the space only the tenant's snapshots hold (ZFS `usedbysnapshots` of its volumes, sampled every 300 seconds and after each snapshot operation). A new snapshot holds nothing, so it is refused only while the tenant is already over the limit; `snapshots` bounds how many there are. The limit is a line where growth stops, not a cap: snapshots keep growing as the disk changes, up to the size of the disk each. Being over it refuses new snapshots and nothing else. In every dimension only growth is refused; a request that adds nothing passes. Without a sample from the last 15 minutes each snapshot counts at the size of its disk, as it did before. The control plane's clock dates a sample, so a node whose clock is wrong cannot keep an old one in use |
-| Disk watermark | Real use of a node's pool: `warning` above 70 percent, `blocked` above 80 (nothing on the node grows), `critical` above 85. `capacity_get` and `node_list` report it; alerts are in section 9.3. Snapshots and thin disks grow after admission, so the watermark, not admission, is what guards a pool |
+| Snapshot quota | `snapshot_gb` is the space only the tenant's snapshots hold (ZFS `usedbysnapshots` of its volumes, sampled every 300 seconds and after each snapshot operation; a thin pool does not measure it, so each snapshot there counts at the size of its disk). A new snapshot holds nothing, so it is refused only while the tenant is already over the limit; `snapshots` bounds how many there are. The limit is a line where growth stops, not a cap: snapshots keep growing as the disk changes, up to the size of the disk each. Being over it refuses new snapshots and nothing else. In every dimension only growth is refused; a request that adds nothing passes. Without a sample from the last 15 minutes each snapshot counts at the size of its disk, as it did before. The control plane's clock dates a sample, so a node whose clock is wrong cannot keep an old one in use |
+| Disk watermark | Real use of a node's pool: `warning` above 70 percent, `blocked` above 80 (nothing on the node grows), `critical` above 85. On a thin pool the fuller of data and metadata counts (#993). `capacity_get` and `node_list` report it; alerts are in section 9.3. Snapshots and thin disks grow after admission, so the watermark, not admission, is what guards a pool |
 | Addresses, ports, domains | Fixed allocations, never oversubscribed |
 
 When admission fails the tool returns `capacity_exhausted` and lists the tenant's idle machines.
@@ -1703,7 +1703,7 @@ them in order on one host, with `--join <existing node>` to add a node that hold
 | Item | Decision |
 |---|---|
 | Node names and management addresses | stable names `carrel01` to `carrel04`; fixed management addresses `192.168.19.101` to `.104`; site `b09` identifies the room |
-| Storage | One storage id on every node of a site, read from site configuration, never hardcoded. B09: ZFS `local-zfs` on a two-disk stripe per node (2026-10-19; the R640 node used LVM-thin `local-lvm`). Migrations copy local disks. No ZFS replication; recovery uses independent backups |
+| Storage | One storage id on every node of a site, read from site configuration, never hardcoded. A ZFS pool or an LVM thin pool (2026-11-29, #993: the Proxmox installer makes a thin pool on a disk without ZFS, so a spare machine pairs without a reinstall). B09: ZFS `local-zfs` on a two-disk stripe per node (2026-10-19; the R640 node used LVM-thin `local-lvm`). Migrations copy local disks. No ZFS replication; recovery uses independent backups |
 | Tenant networks | EVPN zone for primary networks, VXLAN zone for private networks (section 6.2) |
 | VMIDs and templates | site-unique ranges (section 6.1) |
 | Data model | site then node from day one (section 2) |
@@ -1805,7 +1805,7 @@ site, where the owner already has root. The core keeps each plugin's object reco
 dimensions (issues #663, #664), so a plugin moves the work on the node, not the state.
 
 The code does not match this table yet. On 2026-11-29 a single paired machine could not join at
-all: the installer requires a public address, an exit node and a ZFS pool, tenant registration
+all: the installer requires a public address, an exit node and a ZFS pool (fixed by #993), tenant registration
 requires the DNS module, the control plane knows 1 site, and freeze accepts only a Proxmox Backup
 Server. `docs/evaluations/2026-11-29-core-boundary.md` lists the 21 points, every unfinished
 milestone item against this table, the order of work and the decisions still open.
@@ -1893,7 +1893,7 @@ not export:
 | `carrel.node.vcpu.committed`, `.limit` | admission's vCPU count and ceiling |
 | `carrel.node.memory.committed`, `.limit` | the same for memory, in bytes |
 | `carrel.node.disk.committed`, `.limit` | the same for disk, in bytes |
-| `carrel.node.storage.utilization` | real use of the node's pool, 0 to 1: the watermark of section 5.2 |
+| `carrel.node.storage.utilization` | real use of the node's pool, 0 to 1: the watermark of section 5.2. On a thin pool, the fuller of its data and its metadata |
 | `carrel.node.snapshot.counted`, `.declared` | what admission counts for snapshots, and the sum of their disks' sizes |
 | `carrel.node.memory.utilization` | real use of the node's memory, 0 to 1 |
 | `carrel.node.guest.running`, `.reporting` | the node's running Carrel VMs, and how many of them report their memory through the balloon device |
