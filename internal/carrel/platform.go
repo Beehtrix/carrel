@@ -370,6 +370,13 @@ func (e *Execution) Usage(t D) D {
 	for _, f := range frozenRows(e.S, n) {
 		used["ips"] = num(used["ips"]) + 1
 		used["frozen_gb"] = num(used["frozen_gb"]) + num(f["disk_gb"])
+		// A thaw that was begun holds its compute until the live row is
+		// committed or the frozen row is deleted.
+		if boolean(f["thaw_reserved"]) {
+			for k, v := range (D{"vcpu": f["cpu"], "memory_mb": f["memory_mb"], "disk_gb": f["disk_gb"], "machines": 1}) {
+				used[k] = num(used[k]) + num(v)
+			}
+		}
 	}
 	// A freeze in flight holds the disk its frozen machine will take.
 	used["frozen_gb"] = num(used["frozen_gb"]) + e.reservedDisks("", n)
