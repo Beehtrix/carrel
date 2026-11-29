@@ -314,6 +314,7 @@ func TestALockedHalfRefusedAtOnceSaysHowToRemoveIt(t *testing.T) {
 // its mount points on "local".
 func TestAContainerRestoreNamesTheGuestStorage(t *testing.T) {
 	var form url.Values
+	t.Setenv("CARREL_TENANT_POOL", "")
 	s := fixtureWith(t, "pbs", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		form = r.Form
@@ -324,6 +325,29 @@ func TestAContainerRestoreNamesTheGuestStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if form.Get("storage") != "tank" || form.Get("ostemplate") != ct || form.Get("restore") != "1" {
+		t.Fatalf("form %v", form)
+	}
+	// No CARREL_TENANT_POOL: the configure script never ran, the pool may not
+	// exist, and naming it would fail the restore.
+	if _, ok := form["pool"]; ok {
+		t.Fatalf("a restore without CARREL_TENANT_POOL must name no pool: %v", form)
+	}
+}
+
+// With CARREL_TENANT_POOL set, a restore names that pool.
+func TestAVMRestoreNamesThePool(t *testing.T) {
+	var form url.Values
+	t.Setenv("CARREL_TENANT_POOL", "carrel-tenants")
+	s := fixtureWith(t, "pbs", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		form = r.Form
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": "UPID:pve:1:1:1:qmrestore:10100:root@pam!carrel-freeze:"})
+	})
+	vm := "pbs:backup/vm/10100/2026-11-27T00:00:00Z"
+	if _, err := s.pve.start(context.Background(), &run{Phase: "restore", Kind: "vm", VMID: 10100, Volid: vm, Target: s.guestStorage}); err != nil {
+		t.Fatal(err)
+	}
+	if form.Get("pool") != "carrel-tenants" || form.Get("archive") != vm {
 		t.Fatalf("form %v", form)
 	}
 }
