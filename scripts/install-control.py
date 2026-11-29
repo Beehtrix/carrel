@@ -48,6 +48,10 @@ EXECUTABLES = {"node-agent.py": "755", "carrel-agent": "755"}
 # configure-nodes.py makes it once; a run that rotates it and then fails puts
 # the old one back with the old digest in config.json.
 AGENT_TOKEN = Path("/etc/carrel/agent-token")
+# In CT 100. A deploy that puts a node back on SSH makes it (#604).
+NODE_KEY = "/etc/carrel/node_key"
+# Seconds undo() waits for that key to go while carrel is stopped.
+RETIRE_TIMEOUT = 120
 TERMINAL = ("succeeded", "failed", "rolled_back", "cleanup_failed")
 KEEP = 5
 DATABASE = Path("/var/lib/carrel/carrel.db")
@@ -397,8 +401,10 @@ def exclusive(directory):
         os.close(fd)
 
 
-def undo(stage, stamp, before, had_release, configured, activated):
-    """Put back what upgrade stamp replaced, and start carrel again."""
+def undo(stage, stamp, before, had_release, configured, activated, retire_key=False):
+    """Put back what upgrade stamp replaced, and start carrel again.
+
+    retire_key: the run found no node key, so one it made goes again (#934)."""
     # Every step runs even if one fails: the service must come back.
     subprocess.run(["pct", "exec", CT, "--", "systemctl", "stop", "carrel"], check=False)
     if configured or activated:
@@ -431,6 +437,20 @@ def undo(stage, stamp, before, had_release, configured, activated):
             print("WARNING: could not remove the jump generations; until they are removed, jump sync and "
                   "certs writes (including revokes) are refused if the restored carrel predates gen. "
                   "Run in CT 102: rm -f " + " ".join(JUMP_GENS), file=sys.stderr)
+    if retire_key:
+        # config.json is back to what it was; with every node there on the
+        # agent the key configure-nodes.py just authorized goes, and it keeps
+        # the key otherwise. Bounded, and a failure only leaves the key: carrel
+        # is stopped until this returns.
+        try:
+            retired = subprocess.run(["python3", str(stage / "configure-nodes.py"), "--retire-node-key",
+                                      "--restored"], check=False, capture_output=True, text=True,
+                                     timeout=RETIRE_TIMEOUT)
+            error = (retired.stderr or "").strip()[-400:] if retired.returncode else None
+        except (OSError, subprocess.SubprocessError) as e:
+            error = str(e)
+        if error is not None:
+            print("WARNING: could not remove the node key a failed deploy made: " + error, file=sys.stderr)
     subprocess.run(["pct", "exec", CT, "--", "systemctl", "daemon-reload"], check=False)
     subprocess.run(["pct", "exec", CT, "--", "systemctl", "start", "carrel"], check=False)
 
@@ -467,6 +487,8 @@ def install(stage, version):
               **{h: LIB / h for h in [*HELPERS, *EXECUTABLES]}}
     # Read before anything can fail: only a record this run created may be removed.
     had_release = (LIB / "release.json").exists()
+    # Read before configure-nodes.py can make one: only a key this run made goes on a failure (#934).
+    had_key = subprocess.run(["pct", "exec", CT, "--", "test", "-f", NODE_KEY], check=False).returncode == 0
     configured = activated = False
     try:
         ct_command("preflight")
@@ -506,7 +528,7 @@ def install(stage, version):
         print(json.dumps({"health": health, "node_backup": str(stage),
                           "control_backup": f"/opt/carrel/rollback/go-{stamp}.tar.gz"}))
     except BaseException:
-        undo(stage, stamp, before, had_release, configured, activated)
+        undo(stage, stamp, before, had_release, configured, activated, configured and not had_key)
         raise
     finally:
         # Absent only when a first install failed before its units existed.
