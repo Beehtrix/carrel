@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,9 +52,6 @@ func (g domainGrant) zone() string { return or(g.Zone, specialZone) }
 
 // lineage is the certificate name of the grant. "_" starts no tenant slug.
 func (g domainGrant) lineage() string { return "_grant-" + g.ID }
-
-// owner is the comment carrel writes on the grant's DNS record.
-func (g domainGrant) owner() string { return "carrel:b09:grant:" + g.ID }
 
 // base is the name a wildcard covers one label under; an exact grant is its
 // own base.
@@ -154,6 +152,27 @@ func (e *Execution) zoneRecords(z zoneAccess) []D {
 		fail("conflict", "Could not verify DNS namespace ownership")
 	}
 	return dicts(data["result"])
+}
+
+// recordOfOwn reports whether a DNS record is one carrel keeps apart from
+// any grant: an ACME challenge, the origin record or a zone probe; or one
+// that carries this site's tag for one of its tenants or grants as they are
+// now, at the name carrel writes for it.
+func (e *Execution) recordOfOwn(r D) bool {
+	comment, name := str(r["comment"]), str(r["name"])
+	if comment == acmeOwner || comment == originOwner || comment == zoneProbeOwner {
+		return true
+	}
+	if id, ok := strings.CutPrefix(comment, e.P.dnsOwner("grant", "")); ok {
+		g, held := rowOf[domainGrant](e.S, "domain_grants", id)
+		return held && g.Name == name
+	}
+	if id, ok := strings.CutPrefix(comment, e.P.dnsOwner("tenant", "")); ok {
+		n, err := strconv.Atoi(id)
+		t := e.S.TenantN(n)
+		return err == nil && t != nil && name == "*."+str(t["slug"])+"."+specialZone
+	}
+	return false
 }
 
 // addressRecord reports whether a record answers for a name the gateway
@@ -266,7 +285,12 @@ func (e *Execution) checkGrantOverlap(t D, kind, name, ignore, ignoreGrant, zone
 	}
 	existing := false
 	for _, r := range e.zoneRecords(e.zoneNamed(zone)) {
-		if strings.HasPrefix(str(r["comment"]), "carrel:") {
+		// Carrel's own challenge, origin and probe records stay out of the
+		// way, and a record of one of this site's tenants or grants is
+		// checked through them above. Any other record is someone else's:
+		// another site's, or one a removed grant left behind, which
+		// publication would refuse as foreign too (#828).
+		if e.recordOfOwn(r) {
 			continue
 		}
 		recorded := str(r["name"])
@@ -388,10 +412,11 @@ func (e *Execution) GrantRecord(g domainGrant, remove bool) {
 		return
 	}
 	z := e.zoneNamed(g.zone())
+	owner := e.P.dnsOwner("grant", g.ID)
 	records := dicts(e.cfIn(z, "GET", "?name="+url.QueryEscape(g.Name), nil)["result"])
 	ours, foreign := []D{}, []D{}
 	for _, r := range records {
-		if r["comment"] == g.owner() {
+		if r["comment"] == owner {
 			ours = append(ours, r)
 		} else if addressRecord(r) {
 			foreign = append(foreign, r)
@@ -423,7 +448,7 @@ func (e *Execution) GrantRecord(g domainGrant, remove bool) {
 	// One A record of someone else's changes in place, so the name never
 	// stops resolving; anything else is replaced.
 	if len(ours) == 0 && len(foreign) == 1 && foreign[0]["type"] == "A" {
-		e.cfIn(z, "PATCH", "/"+str(foreign[0]["id"]), D{"content": address, "ttl": ttl, "proxied": g.Proxied, "comment": g.owner()})
+		e.cfIn(z, "PATCH", "/"+str(foreign[0]["id"]), D{"content": address, "ttl": ttl, "proxied": g.Proxied, "comment": owner})
 		slog.Info("grant_record_adopted", "grant", g.ID, "name", g.Name, "previous", foreign[0]["content"])
 		return
 	}
@@ -441,7 +466,7 @@ func (e *Execution) GrantRecord(g domainGrant, remove bool) {
 		e.cfIn(z, "DELETE", "/"+str(r["id"]), nil)
 	}
 	if len(ours) == 0 || ours[0]["type"] != "A" {
-		e.cfIn(z, "POST", "", D{"type": "A", "name": g.Name, "content": address, "ttl": ttl, "proxied": g.Proxied, "comment": g.owner()})
+		e.cfIn(z, "POST", "", D{"type": "A", "name": g.Name, "content": address, "ttl": ttl, "proxied": g.Proxied, "comment": owner})
 	}
 }
 
@@ -686,10 +711,11 @@ func (e *Execution) openPortFor(n, vmid int, vip string, port int, proto string)
 // wrote once no port forwards there.
 func (e *Execution) srvRecord(g domainGrant, remove bool) {
 	z := e.zoneNamed(g.zone())
+	owner := e.P.dnsOwner("grant", g.ID)
 	records := dicts(e.cfIn(z, "GET", "?name="+url.QueryEscape(g.Name), nil)["result"])
 	ours, foreign := []D{}, []D{}
 	for _, r := range records {
-		if r["comment"] == g.owner() {
+		if r["comment"] == owner {
 			ours = append(ours, r)
 		} else if r["type"] == "SRV" {
 			foreign = append(foreign, r)
@@ -725,7 +751,7 @@ func (e *Execution) srvRecord(g domainGrant, remove bool) {
 		e.cfIn(z, "DELETE", "/"+str(r["id"]), nil)
 	}
 	if len(ours) == 0 {
-		e.cfIn(z, "POST", "", D{"type": "SRV", "name": g.Name, "data": data, "ttl": 120, "proxied": false, "comment": g.owner()})
+		e.cfIn(z, "POST", "", D{"type": "SRV", "name": g.Name, "data": data, "ttl": 120, "proxied": false, "comment": owner})
 	}
 }
 

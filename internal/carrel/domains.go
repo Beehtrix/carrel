@@ -3,11 +3,11 @@ package carrel
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -78,9 +78,8 @@ func (e *Execution) Reserved() map[string]bool {
 }
 func (e *Execution) DomainRecord(t D, remove bool) {
 	name := "*." + str(t["slug"]) + "." + specialZone
-	// The owner tag is fixed: records already carry it, and each site has
-	// its own zone, so tags of two sites never meet.
-	owner := fmt.Sprintf("carrel:b09:tenant:%d", integer(t["n"]))
+	id := strconv.Itoa(integer(t["n"]))
+	owner := e.P.dnsOwner("tenant", id)
 	records := dicts(e.CF("GET", "?name="+url.QueryEscape(name), nil)["result"])
 	if len(records) > 0 && (len(records) != 1 || records[0]["comment"] != owner) {
 		fail("conflict", "Refusing DNS record owned outside carrel")
@@ -95,6 +94,18 @@ func (e *Execution) DomainRecord(t D, remove bool) {
 		// confirmed the tenant's certificate.
 		e.CF("PATCH", "/"+str(records[0]["id"]), D{"content": address})
 	}
+}
+
+// unnamedSiteTag is the site part of the DNS owner tag of a site with no
+// name: the tag every site wrote before tags named the site (#828).
+const unnamedSiteTag = "b09"
+
+// dnsOwner is the comment carrel writes on a DNS record it owns, and the
+// only one it takes as its own: the site, then what the record is for. A
+// site with no name keeps the tag it always wrote, so its records stay as
+// they are. Another site's tag is someone else's, even in a shared zone.
+func (p *Platform) dnsOwner(kind, id string) string {
+	return "carrel:" + or(p.Config.Site, unnamedSiteTag) + ":" + kind + ":" + id
 }
 
 func (e *Execution) tenantCertificateHeld(t D) bool {
