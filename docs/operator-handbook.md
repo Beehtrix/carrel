@@ -70,6 +70,9 @@ scripts/install.sh --site sites/<site>/cluster.json --join <first node>
     when full. `capacity_get` reports it as `thin_metadata_used`, and the fuller of data and
     metadata sets the disk watermark. Grow it with `lvextend --poolmetadatasize` before it
     reaches 80 percent.
+    When `lvs` gives no valid reading, growth stays blocked, `thin_metadata_used` is left out and
+    `thin_metadata_readable` is `false`; telemetry sends `carrel.node.storage.metadata_unreadable`.
+    Run `lvs` on the node to find out why.
 - `--join` runs `pvecm add <node> --use_ssh 1` once, on a host with no guests.
   - Root on the joining host must reach `root@<node>` by that name without a prompt: its key in the
     node's `authorized_keys`, and the node's host key in its `known_hosts` under that name.
@@ -1040,6 +1043,7 @@ carrel sends no alerts itself. Point an alerting service at the collector's back
 | Alert | Rule |
 |---|---|
 | Pool filling | `carrel.node.storage.utilization` above 0.7 warns, above 0.85 is an error |
+| Thin metadata unreadable | `carrel.node.storage.metadata_unreadable` equal to 1 is an error (growth is blocked) |
 | Memory saturated | `carrel.node.memory.utilization` above 0.9 |
 | Node unreadable | `carrel.node.reachable` below 1 |
 | Repair or backup failed | ERROR records such as `reconcile_failed`, `backup_failed`, `certificate_issuance_failed`, `gateway_config_rejected` |
