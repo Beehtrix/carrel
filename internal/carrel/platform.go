@@ -367,7 +367,7 @@ func (e *Execution) Usage(t D) D {
 		used[dim] = len(e.S.Objects(kind, n))
 	}
 	// A frozen machine keeps its address and charges its disk to its own quota.
-	for _, f := range e.S.Objects("frozen", n) {
+	for _, f := range frozenRows(e.S, n) {
 		used["ips"] = num(used["ips"]) + 1
 		used["frozen_gb"] = num(used["frozen_gb"]) + num(f["disk_gb"])
 	}
@@ -575,7 +575,7 @@ func (e *Execution) AllocatePort(t D) int {
 	return 0
 }
 func (e *Execution) PublicMachine(m D, ports []portGrant) D {
-	safe := without(m, "ssh_keys", "runcmd", "user_data", "mac", "host", "tenant_n", "resize_from", "readiness_token", "access_operation", "network_configured_at", "node", "disk_volume", "thaw_backup", "ca_grants", "ca_applied", "ca_sync", "ca_changed_at")
+	safe := without(m, "ssh_keys", "runcmd", "user_data", "mac", "host", "tenant_n", "resize_from", "readiness_token", "access_operation", "network_configured_at", "node", "disk_volume", "thaw_backup", "freeze_backup", "freeze_runs", "ca_grants", "ca_applied", "ca_sync", "ca_changed_at")
 	report := e.S.guestReport(m["vmid"])
 	if m["kind"] == "ct" && m["state"] == "ready" {
 		report.InitializationStatus, report.ApplicationStatus = "complete", "not_checked"

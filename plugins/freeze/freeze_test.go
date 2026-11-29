@@ -67,6 +67,7 @@ func fixtureWith(t *testing.T, storage string, h http.HandlerFunc) *server {
 	t.Setenv("CARREL_PVE_CA", ca)
 	t.Setenv("CARREL_BACKUP_STORAGE", storage)
 	t.Setenv("CARREL_GUEST_STORAGE", "tank")
+	t.Setenv("CARREL_SITE", "b09")
 	return newServer()
 }
 
@@ -100,7 +101,7 @@ func TestDescribeListsTheOperations(t *testing.T) {
 			t.Errorf("operation %s: schema is not JSON", op.Name)
 		}
 	}
-	if len(got) != 4 || got["machine_freeze"] == nil || got["machine_thaw"] == nil || got["frozen_delete"] == nil || got["backup_sweep"] == nil {
+	if len(got) != 4 || got["freeze"] == nil || got["thaw"] == nil || got["frozen-delete"] == nil || got["backup-sweep"] == nil {
 		t.Fatalf("operations: %v", got)
 	}
 	if len(d.Objects) != 1 || !d.Objects[0].Gone || d.Objects[0].Name != "frozen" {
@@ -131,7 +132,7 @@ func TestDescribeMatchesTheContract(t *testing.T) {
 			Name        string `json:"name"`
 			Description string `json:"description"`
 		}) bool {
-			return x.Name == op.Name
+			return x.Name == "machine_"+op.Name
 		})
 		if i < 0 || c.Tools[i].Description != op.Description {
 			t.Errorf("operation %s differs from the contract", op.Name)
@@ -148,24 +149,31 @@ func TestProbeWithNoBackupStorageIsUnsupported(t *testing.T) {
 
 func TestProbeNeedsThePrivilegesOnTheStorage(t *testing.T) {
 	vms := []string{"VM.Audit", "VM.Backup", "VM.Allocate", "VM.Config.Options"}
+	sdn := []string{"SDN.Use"}
 	all := map[string][]string{"/vms": vms, "/storage/pbs": {"Datastore.Audit", "Datastore.AllocateSpace", "Datastore.Allocate"},
-		"/storage/tank": {"Datastore.AllocateSpace"}, "/nodes/pve": {"Sys.Audit"}}
+		"/storage/tank": {"Datastore.AllocateSpace"}, "/nodes/pve": {"Sys.Audit"}, "/sdn/zones/tenants": sdn, "/sdn/zones/private": sdn}
 	if p := probe(t, fixture(t, "pbs", all)); !p.Supported {
 		t.Fatalf("probe: %+v", p)
 	}
-	short := map[string][]string{"/vms": vms, "/storage/pbs": {"Datastore.Audit", "Datastore.Allocate"}, "/storage/tank": all["/storage/tank"], "/nodes/pve": {"Sys.Audit"}}
+	short := map[string][]string{"/vms": vms, "/storage/pbs": {"Datastore.Audit", "Datastore.Allocate"}, "/storage/tank": all["/storage/tank"], "/nodes/pve": {"Sys.Audit"},
+		"/sdn/zones/tenants": sdn, "/sdn/zones/private": sdn}
 	p := probe(t, fixture(t, "pbs", short))
 	if p.Supported || p.Reason != "the token lacks Datastore.AllocateSpace on /storage/pbs" {
 		t.Fatalf("probe: %+v", p)
 	}
 	// Without Sys.Audit the token sees only its own tasks, not the starts of others.
-	noAudit := map[string][]string{"/vms": vms, "/storage/pbs": all["/storage/pbs"], "/storage/tank": all["/storage/tank"]}
+	noAudit := map[string][]string{"/vms": vms, "/storage/pbs": all["/storage/pbs"], "/storage/tank": all["/storage/tank"], "/sdn/zones/tenants": sdn, "/sdn/zones/private": sdn}
 	if p := probe(t, fixture(t, "pbs", noAudit)); p.Supported || p.Reason != "the token lacks Sys.Audit on /nodes/pve" {
 		t.Fatalf("probe: %+v", p)
 	}
 	// A thaw restores the disks to the guest storage.
-	noGuest := map[string][]string{"/vms": vms, "/storage/pbs": all["/storage/pbs"], "/nodes/pve": {"Sys.Audit"}}
+	noGuest := map[string][]string{"/vms": vms, "/storage/pbs": all["/storage/pbs"], "/nodes/pve": {"Sys.Audit"}, "/sdn/zones/tenants": sdn, "/sdn/zones/private": sdn}
 	if p := probe(t, fixture(t, "pbs", noGuest)); p.Supported || p.Reason != "the token lacks Datastore.AllocateSpace on /storage/tank" {
+		t.Fatalf("probe: %+v", p)
+	}
+	// A thaw restores the NICs to their networks: PVE checks SDN.Use there.
+	noSDN := map[string][]string{"/vms": vms, "/storage/pbs": all["/storage/pbs"], "/storage/tank": all["/storage/tank"], "/nodes/pve": {"Sys.Audit"}, "/sdn/zones/tenants": sdn}
+	if p := probe(t, fixture(t, "pbs", noSDN)); p.Supported || p.Reason != "the token lacks SDN.Use on /sdn/zones/private" {
 		t.Fatalf("probe: %+v", p)
 	}
 }
@@ -176,5 +184,11 @@ func TestProbeWithNoGuestStorageIsUnsupported(t *testing.T) {
 	s = newServer()
 	if p := probe(t, s); p.Supported || !strings.Contains(p.Reason, "CARREL_GUEST_STORAGE") {
 		t.Fatalf("probe: %+v", p)
+	}
+	t.Setenv("CARREL_GUEST_STORAGE", "tank")
+	t.Setenv("CARREL_SITE", "")
+	s = newServer()
+	if p := probe(t, s); p.Supported || !strings.Contains(p.Reason, "CARREL_SITE") {
+		t.Fatalf("probe without a site: %+v", p)
 	}
 }
