@@ -437,6 +437,18 @@ func (e *Execution) MaintainDomains() {
 	defer e.P.domainRun.Unlock()
 	for _, t := range e.S.Tenants() {
 		n := integer(t["n"])
+		// Names kept from a provider that is gone: nobody renews their
+		// certificates, and the gateway refuses a configuration with an
+		// expired one. The operator hears of it on every pass.
+		paused := 0
+		for _, d := range e.domains(n) {
+			if e.siteNamePaused(d) {
+				paused++
+			}
+		}
+		if paused > 0 {
+			slog.Warn("site_names_paused", "type", "maintenance", "tenant", n, "domains", paused)
+		}
 		err := attempt(func() {
 			for _, original := range e.domains(n) {
 				if (original.State != "queued" && original.State != "configuring") || original.ReadyAt > now() {
@@ -447,7 +459,7 @@ func (e *Execution) MaintainDomains() {
 						return (original.OperationID != "" && o["id"] == original.OperationID) || (o["tool"] == "domain_add" && len(arr(o["domain_target"])) > 0 && arr(o["domain_target"])[0] == original.ID)
 					}) != nil
 				}
-				if active() || t["status"] != "active" {
+				if active() || t["status"] != "active" || e.siteNamePaused(original) {
 					continue
 				}
 				var cert D
@@ -472,6 +484,10 @@ func (e *Execution) MaintainDomains() {
 					e.Put("domains", d.ID, n, d)
 					e.DomainAction("domain_add", d.again(), t)
 				}()
+			}
+			// The tenant's wildcard certificate and record are site names.
+			if e.P.Config.dnsOff() {
+				return
 			}
 			e.RenewCertificate(t)
 			func() {

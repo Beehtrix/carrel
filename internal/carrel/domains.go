@@ -52,16 +52,21 @@ func (e *Execution) cloudflare(token, method, path string, body any) D {
 	return d
 }
 func (e *Execution) Reserved() map[string]bool {
+	labels := map[string]bool{}
+	for _, l := range reservedLabels {
+		labels[l] = true
+	}
+	// A site with no DNS provider has no zone whose names a slug could
+	// take: registration needs no check there (#990).
+	if e.P.Config.dnsOff() {
+		return labels
+	}
 	if e.P.Config.CloudflareToken == "" || e.P.Config.CloudflareZone == "" {
 		fail("conflict", "DNS ownership checks are not configured; registration is paused")
 	}
 	data := e.CF("GET", "?per_page=5000", nil)
 	if num(obj(data["result_info"])["total_pages"]) > 1 {
 		fail("conflict", "Could not verify DNS namespace ownership")
-	}
-	labels := map[string]bool{}
-	for _, l := range reservedLabels {
-		labels[l] = true
 	}
 	for _, r := range dicts(data["result"]) {
 		parts := strings.Split(strings.TrimSuffix(str(r["name"]), "."+specialZone), ".")
@@ -218,10 +223,15 @@ func (e *Execution) domainName(a, t D, vmid int, vip vipRecord, service string) 
 	// under one of its grants (PLAN 6.10).
 	name = str(a["sub"]) + "." + str(t["slug"]) + "." + specialZone
 	if a["name"] == nil {
+		e.requireSiteNames()
 		return name, ""
 	}
 	name = strings.ToLower(strings.TrimSuffix(str(a["name"]), "."))
 	g := e.grantCovering(n, name)
+	// A grant in the site's zone outlives a provider that was turned off.
+	if g.zone() == specialZone {
+		e.requireSiteNames()
+	}
 	if g.Kind == "delegated" && service != "" {
 		fail("invalid", "A delegated name asks its target before a certificate; publish a service under sub or an exact or wildcard grant", D{"recovery": "revise_request"})
 	}
@@ -342,7 +352,8 @@ func (e *Execution) domainRemove(a, t D) D {
 				last = false
 			}
 		}
-		if last {
+		// With no DNS provider the record is not carrel's to remove.
+		if last && !e.P.Config.dnsOff() {
 			e.DomainRecord(t, true)
 		}
 		e.S.Remove("domains", record.ID)
