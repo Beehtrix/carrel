@@ -161,6 +161,12 @@ func main() {
 		telemetry.Close()
 		return
 	}
+	// The serving process alone: a backup and the installer's move back
+	// before a rollback must still run on such a configuration (#991).
+	if problem := carrel.GatewayConflict(store, cfg); problem != "" {
+		slog.Error("invalid configuration", "error", problem)
+		fatal()
+	}
 	// Before any operation is recovered: the snapshot tools are the
 	// snapshot plugin's from this release on (#663).
 	if migrated, err := carrel.MigrateSnapshots(store); err != nil {

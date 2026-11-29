@@ -39,21 +39,23 @@ var zonePattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 
 // siteZone is the site's own zone. A site with no DNS provider has none, so
 // whatever needs it says so instead of calling the provider with no zone.
+// It asks for the provider alone: registration reads the zone's records and
+// maintenance removes them on a site with no gateway too (#991).
 func (e *Execution) siteZone() zoneAccess {
-	e.requireSiteNames()
+	e.P.requireNamed("site_names")
 	z := zoneAccess{Name: specialZone, ID: e.P.Config.CloudflareZone, Token: e.P.Config.CloudflareToken}
 	requireProviderKeys(z)
 	return z
 }
 
 // requireSiteNames refuses a name under the site's own domain on a site with
-// no DNS provider. Whatever plans such a name calls it before it writes
-// anything: the certificate and the record come later, outside the request.
+// no gateway or no DNS provider. Whatever plans such a name calls it before
+// it writes anything: the certificate and the record come later, outside the
+// request.
 func (e *Execution) requireSiteNames() {
-	if e.P.Config.dnsOff() {
-		fail("unsupported", "This site does not support site_names: "+noDNSProvider,
-			D{"feature": "site_names", "site": e.P.siteName(), "sites_with_feature": []string{}, "recovery": "revise_request"})
-	}
+	// Before the provider: a name needs the gateway that serves it.
+	e.P.requireNamed("domains")
+	e.P.requireNamed("site_names")
 	requireProviderKeys(zoneAccess{ID: e.P.Config.CloudflareZone, Token: e.P.Config.CloudflareToken})
 }
 

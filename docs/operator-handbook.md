@@ -127,9 +127,25 @@ Step 4 and the release stay separate. The steps one by one (PLAN 8.1):
    can still remove them, and carrel then leaves their DNS records for the operator. Such a
    leftover record carries the comment `carrel:b09:grant:<id>` of the removed grant, so a later
    grant of the same name meets it as foreign: delete the record at the provider before that
-   name is granted again, or approve the new grant with `adopt`. Once a
-   kept certificate expires the gateway refuses every later configuration, as it does for any
-   expired certificate (issue #1000).
+   name is granted again, or approve the new grant with `adopt`. Once a kept certificate
+   expires the gateway leaves that name out and carrel logs `gateway_certificate_expired` on
+   every reconcile.
+   The HTTPS gateway is optional too. A site that publishes no name sets `"no_gateway": true`
+   in the site file before `bootstrap-platform.py` runs and in `config.json`. CT 101 is then
+   the tenant resolver alone, with no Caddy; the node forwards no port 80 or 443 to it; carrel
+   sends it the hosts file only; and `domain_add`, `domain_request`, `domain_transfer`,
+   `domain_proxy`, `zone_add`, an HTTPS publication, a service preview and `service_link` with
+   previews fail with `unsupported` (feature `domains`). The 2 files must agree:
+   `gateway-sync.py` takes the hosts alone only where it finds no Caddy, and refuses it where
+   Caddy is installed, so a mismatch shows as a failed gateway sync. Carrel does not start
+   with `no_gateway` while published names remain: remove them with `domain_remove` first. A
+   site that had a gateway
+   also removes Caddy from CT 101 by hand, with `pct exec 101 -- systemctl disable --now caddy`
+   and `pct exec 101 -- rm /usr/local/bin/caddy`: `bootstrap-platform.py` stops and says so
+   where it still finds it. Grants stay until they lapse, but carrel approves no domain request
+   and publishes no address record for them. With no gateway nothing serves the control
+   plane's own name either, so such a site is reached through another site's control plane or
+   on the infra network.
 5. Workstation, with binaries built on the sandbox:
 
 ```sh
