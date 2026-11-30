@@ -400,13 +400,76 @@ type RoutedBackend struct {
 	SSH Backend
 	Hub *AgentHub
 	// Agents maps a node's SSH target to its name, for nodes whose
-	// transport is agent.
+	// transport is agent. Nodes, when set, replaces it: the routes are read
+	// on every call, so a stored site that is activated or revoked moves
+	// its targets without a restart (#1133).
 	Agents map[string]string
+	Nodes  func() []NodeConfig
+	// StoredKind is the kind ("lab" or "private") of the stored site a
+	// target belongs to, in any state, or "". A stored target with no route
+	// never falls back to SSH: a site that is not active has none.
+	StoredKind func(target string) string
 }
 
+// route is the node carrel routes target to now, if any. As with the map
+// it replaces, a target several agent nodes share goes to the last of them;
+// a node on SSH never shadows an agent node.
+func (b *RoutedBackend) route(target string) (NodeConfig, bool) {
+	if b.Nodes == nil {
+		node, ok := b.Agents[target]
+		return NodeConfig{Name: node, Target: target, Transport: "agent"}, ok
+	}
+	var agent, other NodeConfig
+	hasAgent, hasOther := false, false
+	for _, n := range b.Nodes() {
+		switch {
+		case n.Target != target:
+		case n.Transport == "agent":
+			agent, hasAgent = n, true
+		default:
+			other, hasOther = n, true
+		}
+	}
+	if hasAgent {
+		return agent, true
+	}
+	return other, hasOther
+}
+
+// agent is the node that serves target through the hub, if any.
+func (b *RoutedBackend) agent(target string) (string, bool) {
+	n, ok := b.route(target)
+	if !ok || n.Transport != "agent" {
+		return "", false
+	}
+	return n.Name, true
+}
+
+func (b *RoutedBackend) storedKind(target string) string {
+	if b.StoredKind == nil {
+		return ""
+	}
+	return b.StoredKind(target)
+}
+
+// errSiteNotActive refuses a stream to a stored site's node that has no
+// route, or a private site's node whose agent cannot stream.
+var errSiteNotActive = errors.New("the site of this node is not active")
+
+func siteNotActive(target string) Failure {
+	return Failure{D{"ok": false, "error": D{"code": "backend_unavailable", "message": "The site of this node is not active",
+		"component": "node_adapter", "backend_code": "site_not_active", "target": target, "recovery": "retry_infrastructure"}}}
+}
+
+// Call resolves the route once, so a site activated or revoked meanwhile
+// cannot send the call down 2 different paths.
 func (b *RoutedBackend) Call(ctx context.Context, request D, target string) (any, error) {
-	if node, ok := b.Agents[target]; ok {
-		return b.Hub.Call(ctx, request, node, target)
+	n, ok := b.route(target)
+	switch {
+	case ok && n.Transport == "agent":
+		return b.Hub.Call(ctx, request, n.Name, target)
+	case !ok && b.storedKind(target) != "":
+		return nil, siteNotActive(target)
 	}
 	return b.SSH.Call(ctx, request, target)
 }
@@ -414,8 +477,17 @@ func (b *RoutedBackend) Call(ctx context.Context, request D, target string) (any
 // Stream opens a console through the node's agent when it can stream, and
 // over SSH otherwise: an agent from before streams, or a node on SSH.
 func (b *RoutedBackend) Stream(ctx context.Context, request D, target string) (io.ReadWriteCloser, error) {
-	if node, ok := b.Agents[target]; ok && b.Hub.Capable(node, "stream", time.Now()) {
-		return b.Hub.Stream(ctx, request, node)
+	n, ok := b.route(target)
+	agent := ok && n.Transport == "agent"
+	if agent && b.Hub.Capable(n.Name, "stream", time.Now()) {
+		return b.Hub.Stream(ctx, request, n.Name)
+	}
+	// A stored node with no route gets no console, nor does a private
+	// site's node over SSH: its host is its owner's. A lab node's older
+	// agent still falls back to SSH.
+	kind := b.storedKind(target)
+	if (!ok && kind != "") || (agent && kind == siteKindPrivate) {
+		return nil, errSiteNotActive
 	}
 	s, ok := b.SSH.(Streamer)
 	if !ok {
