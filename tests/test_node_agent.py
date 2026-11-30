@@ -2996,6 +2996,102 @@ def test_thin_snapshots_come_from_lvs(monkeypatch):
     assert calls[0][-1] == "pve" and "pool_lv=data" in calls[0]
 
 
+SITE_STAR = [
+    {
+        "octet": 11,
+        "tenant_n": 3,
+        "network_access": "tenant",
+        "dnat": [{"ip": "10.200.3.20", "proto": "tcp", "port": 8080}],
+    },
+    {"octet": 12, "tenant_n": 4, "network_access": "restricted"},
+]
+
+
+def test_site_nft_golden():
+    module = load("node-agent.py")
+    golden = Path(__file__).parent / "golden" / "site-star.nft"
+    assert module.site_nft(SITE_STAR) == golden.read_text()
+
+
+def test_site_nft_restricted_has_no_owner_lab_rule():
+    module = load("node-agent.py")
+    rules = module.site_nft(SITE_STAR)
+    assert "10.200.3.0/24 accept" in rules
+    assert "10.200.4.0/24" not in rules
+    # With no sites at all the site interface still drops everything.
+    empty = module.site_nft([])
+    assert 'iifname "wg-sites" counter drop' in empty and 'oifname "wg-sites" counter drop' in empty
+
+
+def test_site_nft_matches_the_single_site_interface():
+    # #1128 puts every site on SITE_DEV with one peer each: every rule names
+    # that interface and the site's own /24, never a per-site wg-sNN.
+    module = load("node-agent.py")
+    rules = module.site_nft(SITE_STAR)
+    assert "table inet carrel_site" in rules
+    assert "wg-s1" not in rules and "wg-s*" not in rules
+    for line in rules.splitlines():
+        if line.strip().endswith("accept") and "hook" not in line:
+            assert f'"{module.SITE_DEV}"' in line
+            assert "10.11.3.0/24" in line or "10.12.4.0/24" in line
+    # Each chain ends in a drop for the site interface.
+    assert f'  iifname "{module.SITE_DEV}" counter drop\n }}\n chain forward' in rules
+    assert rules.endswith(f'  oifname "{module.SITE_DEV}" counter drop\n }}\n}}\n')
+    # The gateway drop comes before the site's lab accept.
+    assert rules.index("ip daddr 10.200.3.1 counter drop") < rules.index("ip daddr 10.200.3.0/24 accept")
+
+
+def test_site_nft_scopes_every_reply_to_its_flow():
+    # No blanket established or related accept: each reply rule names the
+    # flow's addresses and port, so a forged ICMP error or a reply to a flow
+    # that never crossed the site interface matches nothing, and a grant that
+    # goes away takes its replies with it.
+    module = load("node-agent.py")
+    rules = module.site_nft(SITE_STAR)
+    dev = module.SITE_DEV
+    assert "related" not in rules and "ct state established" not in rules
+    for line in rules.splitlines():
+        if "ct direction reply" in line:
+            assert "ip saddr 10." in line and "ip daddr 10." in line and "sport" in line
+    # SSH from the jump host into a site, and its replies.
+    assert f'oifname "{dev}" ip saddr 10.200.0.4 ip daddr 10.11.3.0/24 tcp dport 22 accept' in rules
+    assert (
+        f'iifname "{dev}" ip saddr 10.11.3.0/24 tcp sport 22 ip daddr 10.200.0.4 ct direction reply accept'
+        in rules
+    )
+    # Never any other port from the jump host.
+    assert f'oifname "{dev}" ip saddr 10.200.0.4 ip daddr 10.11.3.0/24 accept' not in rules
+    # A DNAT grant that is withdrawn leaves no reply rule behind.
+    withdrawn = module.site_nft([dict(SITE_STAR[0], dnat=[]), SITE_STAR[1]])
+    assert "8080" not in withdrawn
+
+
+def test_site_nft_never_accepts_infra_management_or_control_plane():
+    module = load("node-agent.py")
+    rules = module.site_nft(SITE_STAR)
+    for line in rules.splitlines():
+        if line.strip().endswith("accept"):
+            assert "10.200.0.0/24" not in line and "10.200.0.2" not in line and "10.200.0.3" not in line
+            assert "10.201." not in line and "10.251." not in line
+    for bad in (
+        {"dnat": [{"ip": "10.200.0.3", "proto": "tcp", "port": 80}]},
+        {"dnat": [{"ip": "10.201.3.2", "proto": "tcp", "port": 80}]},
+        {"dnat": [{"ip": "10.251.3.2", "proto": "tcp", "port": 80}]},
+        {"dnat": [{"ip": "10.12.4.2", "proto": "tcp", "port": 80}]},
+        {"dnat": [{"ip": "192.168.1.10", "proto": "tcp", "port": 80}]},
+        {"dnat": [{"ip": "10.200.3.1", "proto": "tcp", "port": 80}]},
+        {"dnat": [{"ip": "10.200.255.10", "proto": "tcp", "port": 443}]},
+        {"dnat": [{"ip": "10.200.3.9", "proto": "icmp", "port": 80}]},
+        {"octet": 10},
+        {"octet": 100},
+        {"tenant_n": 0},
+    ):
+        with pytest.raises(ValueError):
+            module.site_nft([dict(SITE_STAR[0], **bad)])
+    with pytest.raises(ValueError):
+        module.site_nft([SITE_STAR[0], dict(SITE_STAR[1], octet=11)])
+
+
 SITE_KEY_A = "A" * 43 + "="
 SITE_KEY_B = "B" * 42 + "E="
 SITE_STATE = {

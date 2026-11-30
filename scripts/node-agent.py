@@ -985,6 +985,80 @@ table inet carrel_vpn {{
 """
 
 
+SITE_JUMP = "10.200.0.4"  # the platform SSH jump host (CT 102)
+
+
+def site_nft(sites):
+    """The nft table for the private-site star (PLAN 8.4). A private site is
+    untrusted: its owner has root. Every site shares SITE_DEV, one WireGuard
+    peer each, so a rule names the site by its /24 (10.<octet>.<tenant>.0/24,
+    which AllowedIPs pins to that peer). A site reaches its owner's own lab
+    10.200.N.0/24 (only when network_access is "tenant"), the jump host and the
+    DNAT targets an admin approved, which are tenant lab addresses only.
+    Everything else is dropped: infrastructure (10.200.0.0/24), management, VPN
+    clients, service egress, the control plane, every other tenant and site.
+    SITE_DEV drops by default, IPv6 included (table inet), and the table loads
+    before the interface is up (as in vpn_apply).
+
+    Each allowed flow has 2 rules: its first direction, and its replies
+    (ct direction reply, same addresses and port). There is no blanket
+    established or related accept: a forged ICMP error or a reply to a flow
+    that never crossed SITE_DEV matches nothing, and when a grant goes away
+    its rules go with it, cutting the flows it allowed. Allowed: from the
+    site, its owner's lab (both ways, network_access "tenant"), the jump
+    host's SSH and its DNAT targets; into the site, SSH from the jump host.
+
+    sites: [{"octet": O (1-99), "tenant_n": owner's serial, "network_access":
+    "tenant" | "restricted", "dnat": [{"ip", "proto", "port"}]}]. Pure: no I/O."""
+    ingress, egress, seen = [], [], set()
+    dev = SITE_DEV
+    lab_range = ipaddress.IPv4Network("10.200.0.0/16")
+    for site in sorted(sites, key=lambda s: s["octet"]):
+        o = integer(site["octet"], 1, 99)
+        if o == 10:
+            raise ValueError("private site octet 10 is the old host's range")
+        if o in seen:
+            raise ValueError("private site repeats another")
+        seen.add(o)
+        n = integer(site["tenant_n"], 1, 254)
+        own, lab = f"10.{o}.{n}.0/24", f"10.200.{n}.0/24"
+        # The node's own gateway address is in the tenant /24 too: never for a site.
+        ingress.append(f'iifname "{dev}" ip saddr {own} ip daddr 10.200.{n}.1 counter drop')
+        # The site's SSH to the jump host, and the jump host's SSH into the site.
+        ingress.append(f'iifname "{dev}" ip saddr {own} ip daddr {SITE_JUMP} tcp dport 22 accept')
+        egress.append(f'oifname "{dev}" ip saddr {SITE_JUMP} tcp sport 22 ip daddr {own} ct direction reply accept')
+        egress.append(f'oifname "{dev}" ip saddr {SITE_JUMP} ip daddr {own} tcp dport 22 accept')
+        ingress.append(f'iifname "{dev}" ip saddr {own} tcp sport 22 ip daddr {SITE_JUMP} ct direction reply accept')
+        if site.get("network_access", "tenant") == "tenant":
+            ingress.append(f'iifname "{dev}" ip saddr {own} ip daddr {lab} accept')
+            egress.append(f'oifname "{dev}" ip saddr {lab} ip daddr {own} accept')
+        for t in site.get("dnat", []):
+            ip = ipaddress.IPv4Address(t["ip"])
+            # A tenant's lab /24 only: serials 1 to 254, never infra (0) or fetch (255).
+            if ip not in lab_range or not 1 <= ip.packed[2] <= 254 or ip.packed[3] in (0, 1, 255):
+                raise ValueError("a site's DNAT target is a tenant lab address only")
+            if t["proto"] not in ("tcp", "udp"):
+                raise ValueError("invalid DNAT protocol")
+            port = integer(t["port"], 1, 65535)
+            ingress.append(f'iifname "{dev}" ip saddr {own} ip daddr {ip} {t["proto"]} dport {port} accept')
+            egress.append(f'oifname "{dev}" ip saddr {ip} {t["proto"]} sport {port} ip daddr {own} ct direction reply accept')
+    return f"""add table inet carrel_site
+flush table inet carrel_site
+table inet carrel_site {{
+ chain prerouting {{
+  type filter hook prerouting priority -150; policy accept;
+  iifname "{dev}" ct state invalid counter drop
+{"".join("  " + r + chr(10) for r in ingress)}  iifname "{dev}" counter drop
+ }}
+ chain forward {{
+  type filter hook forward priority -25; policy accept;
+  oifname "{dev}" ct state invalid counter drop
+{"".join("  " + r + chr(10) for r in egress)}  oifname "{dev}" counter drop
+ }}
+}}
+"""
+
+
 def vpn(state):
     """Bring each tenant's WireGuard interface to the desired peers; returns
     the public key and port of each, which the control plane hands to clients.
