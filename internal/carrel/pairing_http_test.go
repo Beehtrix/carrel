@@ -79,6 +79,7 @@ func withPairing(t *testing.T, p *Platform) []byte {
 	p.Config.PairingListen, p.Config.PairingURL, p.Config.PairingCertFile, p.Config.PairingKeyFile, p.Config.PairingCAFile =
 		c.PairingListen, c.PairingURL, c.PairingCertFile, c.PairingKeyFile, c.PairingCAFile
 	p.PairingListening()
+	p.Config.SiteMarksFile = filepath.Join(t.TempDir(), "site-marks.json")
 	return ca
 }
 
@@ -442,16 +443,13 @@ func TestListenersKeepLabAndPrivateNodesApart(t *testing.T) {
 	}
 }
 
-// An admin can reject a private site request but not approve one yet
-// (#1093); the request list hides the CSR.
+// An admin can reject a private site request; the request list hides the
+// CSR.
 func TestPrivateSiteRequestDecisions(t *testing.T) {
 	p, _ := fixture(t)
 	withPairing(t, p)
 	srv, client := pairingServer(t, p, unlimited())
-	token := str(p.Execute(context.Background(), "site_pair", D{}, person("alice", false))["token"])
-	_, out := redeem(t, client, srv.URL, D{"token": token, "csr": p256CSR(t), "node": "pve"})
-	var got D
-	must(json.Unmarshal(out, &got))
+	id := fileSite(t, p, client, srv.URL)
 	admin := person("root", true)
 	all := p.Execute(context.Background(), "request_list_all", D{}, admin)
 	for _, r := range dicts(all["requests"]) {
@@ -459,14 +457,177 @@ func TestPrivateSiteRequestDecisions(t *testing.T) {
 			t.Fatal("the list shows the CSR")
 		}
 	}
-	if r := p.Execute(context.Background(), "request_approve", D{"id": got["request"]}, admin); failure(r)["code"] != "unavailable" {
-		t.Fatalf("approve: %v", r)
-	}
-	if r := p.Execute(context.Background(), "request_reject", D{"id": got["request"]}, admin); r["ok"] != true || obj(r["request"])["status"] != "rejected" {
+	if r := p.Execute(context.Background(), "request_reject", D{"id": id}, admin); r["ok"] != true || obj(r["request"])["status"] != "rejected" {
 		t.Fatalf("reject: %v", r)
+	}
+	if len(p.Store.pairedSites()) != 0 {
+		t.Fatal("a rejected request made a site")
 	}
 	if r := p.Execute(context.Background(), "site_pair", D{}, person("alice", false)); r["token"] == nil {
 		t.Fatalf("a rejected site still counts: %v", r)
+	}
+}
+
+// fileSite mints alice a code and redeems it: the id of the request.
+func fileSite(t *testing.T, p *Platform, client *http.Client, url string) string {
+	t.Helper()
+	token := str(p.Execute(context.Background(), "site_pair", D{}, person("alice", false))["token"])
+	code, out := redeem(t, client, url, D{"token": token, "csr": p256CSR(t), "node": "pve"})
+	if code != 202 {
+		t.Fatalf("redeem: %d %s", code, out)
+	}
+	var got D
+	must(json.Unmarshal(out, &got))
+	return str(got["request"])
+}
+
+// Approval issues the site id, the octet and the name in 1 step; ids and
+// octets are never handed out twice, 10.10 is skipped and an empty pool
+// refuses with its own code.
+func TestPrivateSiteApproval(t *testing.T) {
+	p, _ := fixture(t)
+	withPairing(t, p)
+	srv, client := pairingServer(t, p, unlimited())
+	admin := person("root", true)
+	approve := func(id string, dry bool) D {
+		return p.Execute(context.Background(), "request_approve", D{"id": id, "dry_run": dry}, admin)
+	}
+	id := fileSite(t, p, client, srv.URL)
+	if r := approve(id, true); r["dry_run"] != true || obj(r["site"])["name"] != "alice" || len(p.Store.pairedSites()) != 0 ||
+		p.Store.SiteGet(privatePoolKind, privatePoolID) != nil || obj(r["request"])["csr"] != nil {
+		t.Fatalf("dry run: %v", r)
+	}
+	r := approve(id, false)
+	site := obj(r["site"])
+	first := integer(site["id"])
+	if r["ok"] != true || site["name"] != "alice" || site["prefix"] != "10.1.0.0/16" || site["state"] != siteActive ||
+		site["node"] != pairedNodeName(first, "pve") || obj(r["request"])["status"] != "approved" || obj(r["request"])["csr"] != nil {
+		t.Fatalf("approve: %v", r)
+	}
+	if got := p.privateSites(siteActive); len(got) != 1 || got[0].ID != first || got[0].Nodes[0].Name != pairedNodeName(first, "pve") {
+		t.Fatalf("private sites %v", got)
+	}
+	if r := approve(id, false); failure(r)["code"] != "conflict" {
+		t.Fatalf("approved twice: %v", r)
+	}
+	if r := p.Execute(context.Background(), "site_pair", D{}, person("alice", false)); failure(r)["code"] != "quota_exceeded" {
+		t.Fatalf("a second site: %v", r)
+	}
+	// Revoked, removed by hand: the next site takes a new name, a new id
+	// and a new octet, never the removed ones.
+	must(p.Store.PairedSiteState(first, siteRevoked))
+	id = fileSite(t, p, client, srv.URL)
+	second := obj(approve(id, false)["site"])
+	if second["name"] != "alice-2" || second["prefix"] != "10.2.0.0/16" || integer(second["id"]) <= first {
+		t.Fatalf("second site %v", second)
+	}
+	must(p.Store.PairedSiteState(integer(second["id"]), siteRevoked))
+	p.Store.Exec(`DELETE FROM paired_sites WHERE id=?`, integer(second["id"]))
+	p.Store.reloadPairedSites()
+	id = fileSite(t, p, client, srv.URL)
+	third := obj(approve(id, false)["site"])
+	if third["name"] != "alice-2" || third["prefix"] != "10.3.0.0/16" || integer(third["id"]) <= integer(second["id"]) {
+		t.Fatalf("after a removal %v", third)
+	}
+	// 10.10 is skipped.
+	must(p.Store.PairedSiteState(integer(third["id"]), siteRevoked))
+	p.Store.SitePut(privatePoolKind, privatePoolID, D{"next": skippedOctet})
+	id = fileSite(t, p, client, srv.URL)
+	if got := obj(approve(id, false)["site"]); got["prefix"] != "10.11.0.0/16" {
+		t.Fatalf("10.10: %v", got)
+	}
+	// An empty pool refuses, writes nothing and leaves the request pending.
+	for _, v := range p.Store.pairedSites() {
+		if v.State == siteActive {
+			must(p.Store.PairedSiteState(v.ID, siteRevoked))
+		}
+	}
+	p.Store.SitePut(privatePoolKind, privatePoolID, D{"next": lastPrivateOctet + 1})
+	id = fileSite(t, p, client, srv.URL)
+	before := len(p.Store.pairedSites())
+	if r := approve(id, true); failure(r)["code"] != "capacity_exhausted" {
+		t.Fatalf("dry run on an empty pool: %v", r)
+	}
+	if r := approve(id, false); failure(r)["code"] != "capacity_exhausted" || obj(failure(r)["details"])["pool"] != "private_site_octets" && failure(r)["pool"] != "private_site_octets" {
+		t.Fatalf("empty pool: %v", r)
+	}
+	if len(p.Store.pairedSites()) != before || p.Store.Get("requests", id)["status"] != "pending" {
+		t.Fatal("a refused approval wrote")
+	}
+}
+
+// A stored lab site's prefix never moves the private pool, and its node
+// target blocks the carrel name it equals.
+func TestPrivateSiteApprovalAndLabRows(t *testing.T) {
+	p, _ := fixture(t)
+	withPairing(t, p)
+	srv, client := pairingServer(t, p, unlimited())
+	tn := integer(p.Store.Tenants()[0]["n"])
+	lab, err := p.Store.PairedSiteAdd(siteKindLab, tn, "gpu", "10.200.0.0/16", []NodeConfig{{Name: "pve1", Target: "s2-pve"}})
+	must(err)
+	must(p.Store.PairedSiteState(lab, siteActive))
+	admin := person("root", true)
+	id := fileSite(t, p, client, srv.URL)
+	if r := p.Execute(context.Background(), "request_approve", D{"id": id}, admin); failure(r)["code"] != "conflict" {
+		t.Fatalf("a lab target: %v", r)
+	}
+	// A revoked lab row does not block: an active row takes precedence,
+	// and its 10.200 prefix never moves the pool.
+	must(p.Store.PairedSiteState(lab, siteRevoked))
+	r := p.Execute(context.Background(), "request_approve", D{"id": id}, admin)
+	if got := obj(r["site"]); got["prefix"] != "10.1.0.0/16" || got["node"] != "s2-pve" {
+		t.Fatalf("a revoked lab target: %v", r)
+	}
+	if len(p.privateSites(siteActive)) != 1 {
+		t.Fatal("the approved site is not usable")
+	}
+}
+
+// A restored older store hands out neither the id nor the octet of a site
+// approved after its backup: the marks file is outside the store (#1155).
+func TestPrivateSiteApprovalAfterARestore(t *testing.T) {
+	p, _ := fixture(t)
+	withPairing(t, p)
+	srv, client := pairingServer(t, p, unlimited())
+	admin := person("root", true)
+	first := obj(p.Execute(context.Background(), "request_approve", D{"id": fileSite(t, p, client, srv.URL)}, admin)["site"])
+	// The restore: the row, the sequence and the store's mark are gone.
+	p.Store.Exec(`DELETE FROM paired_sites`)
+	p.Store.Exec(`DELETE FROM sqlite_sequence WHERE name='paired_sites'`)
+	p.Store.SiteRemove(privatePoolKind, privatePoolID)
+	p.Store.reloadPairedSites()
+	second := obj(p.Execute(context.Background(), "request_approve", D{"id": fileSite(t, p, client, srv.URL)}, admin)["site"])
+	if integer(second["id"]) <= integer(first["id"]) || second["prefix"] != "10.2.0.0/16" {
+		t.Fatalf("after a restore: %v then %v", first, second)
+	}
+	// Without the file, approval refuses rather than guess.
+	must(p.Store.PairedSiteState(integer(second["id"]), siteRevoked))
+	id := fileSite(t, p, client, srv.URL)
+	p.Config.SiteMarksFile = ""
+	if r := p.Execute(context.Background(), "request_approve", D{"id": id}, admin); failure(r)["code"] != "unavailable" {
+		t.Fatalf("no marks file: %v", r)
+	}
+}
+
+// Approval checks the tenant and the key again: the redeem may be days old.
+func TestPrivateSiteApprovalChecksAgain(t *testing.T) {
+	p, _ := fixture(t)
+	withPairing(t, p)
+	srv, client := pairingServer(t, p, unlimited())
+	admin := person("root", true)
+	id := fileSite(t, p, client, srv.URL)
+	r := p.Store.Get("requests", id)
+	r["key_sha256"] = strings.Repeat("0", 64)
+	p.Store.Put("requests", id, integer(r["tenant_n"]), r)
+	if r := p.Execute(context.Background(), "request_approve", D{"id": id}, admin); failure(r)["code"] != "conflict" {
+		t.Fatalf("another key: %v", r)
+	}
+	p.Store.Exec(`UPDATE tenants SET status='suspended' WHERE n=?`, integer(r["tenant_n"]))
+	if r := p.Execute(context.Background(), "request_approve", D{"id": id}, admin); failure(r)["code"] != "conflict" {
+		t.Fatalf("a suspended tenant: %v", r)
+	}
+	if len(p.Store.pairedSites()) != 0 {
+		t.Fatal("a refused approval made a site")
 	}
 }
 
