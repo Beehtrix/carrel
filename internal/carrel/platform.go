@@ -84,7 +84,10 @@ type Platform struct {
 	desired sync.Map
 	// agentRoots is the lab root agents' client certificates chain to (#601).
 	agentRoots agentRoots
-	delegated  sync.Mutex
+	// pairingID is the pairing listener's certificate and pin (#1092).
+	pairingID pairingIdentity
+	pairingOn atomic.Bool
+	delegated sync.Mutex
 	// delegatedAsks bounds the work Caddy's on-demand asks cause.
 	delegatedAsks askLimiter
 	// proxyProbe replaces the check through Cloudflare in tests.
