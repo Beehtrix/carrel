@@ -38,6 +38,8 @@ type agentNode struct {
 	session string
 	seq     uint64
 	retired map[string]bool
+	// retiredOrder is retired oldest first, so the oldest goes at the cap.
+	retiredOrder []string
 	// seen is when the node's agent last polled.
 	seen time.Time
 	// protocol, release and capabilities are what the agent reported in its
@@ -203,6 +205,14 @@ func (h *AgentHub) Claim(ctx context.Context, node, session string, seq uint64, 
 	}
 }
 
+// maxAgentSession bounds a claim's session id; the agent sends 26
+// characters (rand.Text). maxRetiredSessions bounds the sessions a node
+// remembers as replaced.
+const (
+	maxAgentSession    = 64
+	maxRetiredSessions = 256
+)
+
 // accept records a poll: it is from the current process and newer than its
 // last one, or it is refused. It fails what the agent lost and marks the
 // agent alive.
@@ -218,7 +228,16 @@ func (h *AgentHub) accept(node, session string, seq uint64, held []string) bool 
 		return false
 	}
 	if session != n.session && n.session != "" {
+		// Bounded: an agent that restarts in a loop, or a private agent
+		// that sends a new session each poll, cannot grow it without end.
+		// Only the oldest is forgotten: a session retired that long ago
+		// belongs to a process long gone.
+		if len(n.retiredOrder) >= maxRetiredSessions {
+			delete(n.retired, n.retiredOrder[0])
+			n.retiredOrder = n.retiredOrder[1:]
+		}
 		n.retired[n.session] = true
+		n.retiredOrder = append(n.retiredOrder, n.session)
 	}
 	n.session, n.seq, n.seen = session, seq, time.Now()
 	for id, job := range n.jobs {
