@@ -275,29 +275,23 @@ func (e *Execution) Admin(tool string, a, w D) D {
 		t["quota"] = limits
 	case "tenant_suspend":
 		if !dry {
-			for _, m := range e.S.Objects("machines", integer(t["n"])) {
-				stop := func() { e.Call(D{"op": "action", "machine": m, "action": "stop"}) }
-				if e.P.siteOf(m).Kind == siteKindPrivate {
-					// Its owner's host may be off or revoked: the suspension
-					// stands, and the site loses its tunnel and entries.
-					if err := attempt(stop); err != nil {
-						slog.Warn("suspend_private_stop_failed", "tenant", t["n"], "vmid", m["vmid"], "error", describe(err))
-					}
-				} else {
-					stop()
-				}
-				m = merge(m, D{"state": "stopped", "power_state": "stopped", "onboot": false, "ssh_ready": false})
-				e.Put("machines", m["vmid"], integer(t["n"]), m)
-				e.P.notifyReport(integer(m["vmid"]))
-			}
-			e.S.Exec("UPDATE tenants SET status='suspended' WHERE n=?", t["n"])
+			e.suspendTenant(t)
+		}
+	case "tenant_resume":
+		// The way back from tenant_suspend and the alumni schedule (#856).
+		// Machines stay stopped; the owner starts them. A grace still
+		// recorded is cleared, so the schedule starts a new one if Keycloak
+		// still says the tenant left.
+		if t["status"] != "suspended" {
+			fail("conflict", "Tenant is not suspended", D{"recovery": "revise_request"})
+		}
+		if !dry {
+			e.S.Exec("UPDATE tenants SET status='active',grace_started_at=NULL,grace_reason=NULL WHERE n=? AND status='suspended'", t["n"])
 			e.P.invalidateInventory()
-			// The gateway answers delegated names it knows itself (#166):
-			// it must forget the suspended tenant's names now. The suspension
-			// stands if it is unreachable; the maintenance pass retries.
 			if err := attempt(func() { e.Reconcile() }); err != nil {
-				slog.Warn("suspend_reconcile_failed", "tenant", t["n"], "error", describe(err))
+				slog.Warn("resume_reconcile_failed", "tenant", t["n"], "error", describe(err))
 			}
+			t["status"] = "active"
 		}
 	}
 	return D{"dry_run": dry, "quota_after": e.Quota(t, "")}
@@ -374,4 +368,32 @@ func servicesActive(services map[string]any) bool {
 		}
 	}
 	return true
+}
+
+// suspendTenant stops every machine of the tenant and suspends it, as
+// tenant_suspend does; the alumni schedule uses it too (#864).
+func (e *Execution) suspendTenant(t D) {
+	for _, m := range e.S.Objects("machines", integer(t["n"])) {
+		stop := func() { e.Call(D{"op": "action", "machine": m, "action": "stop"}) }
+		if e.P.siteOf(m).Kind == siteKindPrivate {
+			// Its owner's host may be off or revoked: the suspension
+			// stands, and the site loses its tunnel and entries.
+			if err := attempt(stop); err != nil {
+				slog.Warn("suspend_private_stop_failed", "tenant", t["n"], "vmid", m["vmid"], "error", describe(err))
+			}
+		} else {
+			stop()
+		}
+		m = merge(m, D{"state": "stopped", "power_state": "stopped", "onboot": false, "ssh_ready": false})
+		e.Put("machines", m["vmid"], integer(t["n"]), m)
+		e.P.notifyReport(integer(m["vmid"]))
+	}
+	e.S.Exec("UPDATE tenants SET status='suspended' WHERE n=?", t["n"])
+	e.P.invalidateInventory()
+	// The gateway answers delegated names it knows itself (#166):
+	// it must forget the suspended tenant's names now. The suspension
+	// stands if it is unreachable; the maintenance pass retries.
+	if err := attempt(func() { e.Reconcile() }); err != nil {
+		slog.Warn("suspend_reconcile_failed", "tenant", t["n"], "error", describe(err))
+	}
 }
