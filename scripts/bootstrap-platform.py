@@ -192,6 +192,27 @@ def import_sources(config):
     return rules
 
 
+# What the infra firewall drops from CT 100 (infra_nft below).
+INFRA_DROPPED = [ipaddress.IPv4Network(n) for n in
+                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16")]
+
+
+def backup_target(config):
+    """The control plane sends its nightly backup over SSH to the site file's
+    backup_target (scripts/backup-target.py); one in a range the infra
+    firewall drops needs the same opening as an import source."""
+    entry = config.get("backup_target")
+    if not entry:
+        return []
+    address = ipaddress.IPv4Address(entry["address"])
+    port = entry.get("port", 22)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise SystemExit(f"backup_target: bad port {port!r}")
+    if not any(address in network for network in INFRA_DROPPED):
+        return []
+    return [f'iifname "vmbr98" ip saddr 10.200.0.3 ip daddr {address} tcp dport {port} accept']
+
+
 def peer_agent(config, node):
     # The other nodes' carrel-agent reaches the agent listener over the underlay,
     # routed (not masqueraded) so the control plane sees each node's own address.
@@ -454,7 +475,7 @@ PEER_AGENT
     rules = rules.replace("MANAGEMENT", config.get("management_interface", config["underlay_interface"]))
     rules = rules.replace("UNDERLAY", "\n".join("  " + rule for rule in underlay(config, host)))
     rules = rules.replace("PEER_SSH\n", "".join("  " + rule + "\n" for rule in peer_ssh(config, host)))
-    rules = rules.replace("IMPORT_SOURCES\n", "".join("  " + rule + "\n" for rule in import_sources(config)))
+    rules = rules.replace("IMPORT_SOURCES\n", "".join("  " + rule + "\n" for rule in [*import_sources(config), *backup_target(config)]))
     rules = rules.replace("PEER_AGENT\n", "".join("  " + rule + "\n" for rule in peer_agent(config, host)))
     return rules
 
