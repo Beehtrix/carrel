@@ -222,6 +222,28 @@ func failCode(f func()) (code any) {
 	return ""
 }
 
+func TestOwnAddressRecordsAreBounded(t *testing.T) {
+	p, app, _, alice := entryFixture(t)
+	ctx, member := context.Background(), person("alice", false)
+	for i := 0; i < ownEntryLimit; i++ {
+		open := D{"machine": "home", "port": 22, "proto": "tcp", "public_port": 2000 + i, "address": "8.8.4.4"}
+		if out := app.Call(ctx, "port_open", open, member); failure(out)["code"] != nil {
+			t.Fatal(i, string(encoded(out)))
+		}
+	}
+	if len(p.execution(ctx).ownEntries(alice)) != ownEntryLimit {
+		t.Fatal("records:", len(p.execution(ctx).ownEntries(alice)))
+	}
+	over := D{"machine": "home", "port": 22, "proto": "tcp", "public_port": 3999, "address": "8.8.4.4"}
+	if out := app.Call(ctx, "port_open", over, member); failure(out)["code"] != "quota_exceeded" {
+		t.Fatal("over the cap:", string(encoded(out)))
+	}
+	again := D{"machine": "home", "port": 22, "proto": "tcp", "public_port": 2000, "address": "8.8.4.4"}
+	if out := app.Call(ctx, "port_open", again, member); failure(out)["code"] != nil {
+		t.Fatal("an existing record stays idempotent:", string(encoded(out)))
+	}
+}
+
 func TestAnOwnAddressIsOnlyRecorded(t *testing.T) {
 	p, app, _, alice := entryFixture(t)
 	ctx, member := context.Background(), person("alice", false)
@@ -241,7 +263,11 @@ func TestAnOwnAddressIsOnlyRecorded(t *testing.T) {
 	if len(arr(list["own_address_ports"])) != 1 || len(arr(list["ports"])) != 0 {
 		t.Fatal("list:", string(encoded(list)))
 	}
+	p.Store.SitePut("public_pool", "netbox", D{"ranges": []any{D{"start": "9.9.9.10/24", "end": "9.9.9.20/24"}}})
 	for _, bad := range []D{
+		{"address": "9.9.9.10"},                    // the lab's public pool, first address
+		{"address": "9.9.9.20"},                    // the lab's public pool, last address
+		{"address": "::ffff:9.9.9.15"},             // the lab's public pool, IPv4-mapped
 		{"address": "140.113.60.184"},              // the lab's address
 		{"address": "10.0.0.1"},                    // private
 		{"address": "home.winlab.tw"},              // the lab's zone
@@ -252,6 +278,9 @@ func TestAnOwnAddressIsOnlyRecorded(t *testing.T) {
 		if out := app.Call(ctx, "port_open", merge(open, bad), member); failure(out)["code"] != "invalid" {
 			t.Fatal(bad, string(encoded(out)))
 		}
+	}
+	if out := app.Call(ctx, "port_open", merge(open, D{"address": "9.9.9.21", "public_port": 2224, "dry_run": true}), member); failure(out)["code"] != nil {
+		t.Fatal("an address next to the pool:", string(encoded(out)))
 	}
 	if out := app.Call(ctx, "port_open", merge(open, D{"address": "8.8.8.8"}), member); failure(out)["code"] != "conflict" {
 		t.Fatal("another address on the same port:", string(encoded(out)))
