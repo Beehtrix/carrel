@@ -275,10 +275,13 @@ func NewClient(ctx context.Context, h *http.Client, base, auth string, marker Ma
 func (c *Client) Writes() int { return c.writes }
 
 // errorDetail is the part of a failed response's body the error carries; the
-// error reaches the audit log, so no form of the token may (#1240). A refusal
-// of the credentials (401, 403) is where a server or proxy echoes them, and
-// its body says nothing the status does not: it carries none. A body cut
-// short may hold a token too short to recognise: it carries none either.
+// error reaches the audit log, so no form of the token may (#1240, #1243). A
+// refusal of the credentials (401, 403) is where a server or proxy echoes
+// them, and its body says nothing the status does not: it carries none. A
+// body cut short may hold a token too short to recognise: it carries none
+// either. On any other status only NetBox's own JSON error fields are kept
+// (`detail`, DRF field errors); an encoded, cut or otherwise shaped echo
+// never reaches the log.
 func errorDetail(status int, raw []byte, readErr error, auth string) string {
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return "(body withheld)"
@@ -286,7 +289,50 @@ func errorDetail(status int, raw []byte, readErr error, auth string) string {
 	if readErr != nil {
 		return "(body incomplete)"
 	}
-	return redact(strings.TrimSpace(string(raw)), auth)
+	summary, ok := netboxErrorSummary(raw)
+	if !ok {
+		return "(body withheld)"
+	}
+	return redact(summary, auth)
+}
+
+// netboxErrorSummary keeps NetBox's own error text: the "detail" string (or
+// list of strings) and DRF field errors (lists of strings). Any other shape
+// is refused so a proxy body that echoes the token JSON-escaped, base64-
+// encoded or cut short cannot ride along (#1243).
+func netboxErrorSummary(raw []byte) (string, bool) {
+	obj := decodeBytes(bytes.TrimSpace(raw))
+	if obj == nil {
+		return "", false
+	}
+	out := value.D{}
+	for k, v := range obj {
+		switch x := v.(type) {
+		case string:
+			if k != "detail" {
+				continue
+			}
+			out[k] = x
+		case []any:
+			strs := make([]string, 0, len(x))
+			for _, el := range x {
+				s, ok := el.(string)
+				if !ok {
+					strs = nil
+					break
+				}
+				strs = append(strs, s)
+			}
+			if strs == nil {
+				continue
+			}
+			out[k] = strs
+		}
+	}
+	if len(out) == 0 {
+		return "", false
+	}
+	return string(value.Encoded(out)), true
 }
 
 // redact removes every part of the Authorization value from body, and each

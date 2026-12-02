@@ -2,6 +2,7 @@ package netbox
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -80,5 +81,39 @@ func TestAV2TokenSecretAloneIsRedacted(t *testing.T) {
 func TestATokenOfOtherBytesWithholdsTheBody(t *testing.T) {
 	if got := redact("bad request", "Token \xff\xfe0123456789abcdef"); got != "(body withheld)" {
 		t.Fatal(got)
+	}
+}
+
+func TestOnlyNetBoxErrorFieldsReachTheError(t *testing.T) {
+	// A NetBox validation body is useful; a proxy echo that is encoded, cut
+	// or shaped differently is not (#1243).
+	auth := "Token 0123456789abcdefABCDEF0123456789abcdef01"
+	token := strings.Fields(auth)[1]
+	cases := []struct {
+		status int
+		body   string
+		want   string
+	}{
+		{http.StatusBadRequest, `{"detail":"A device with this name already exists."}`, `{"detail":"A device with this name already exists."}`},
+		{http.StatusBadRequest, `{"name":["This field is required."],"slug":["Enter a valid slug."]}`, `{"name":["This field is required."],"slug":["Enter a valid slug."]}`},
+		{http.StatusBadRequest, `{"detail":["one","two"]}`, `{"detail":["one","two"]}`},
+		// JSON-escaped token inside detail: unmarshalled then redacted.
+		{http.StatusConflict, `{"detail":"denied for \u0054oken ` + token + `"}`, `{"detail":"denied for Token [redacted]"}`},
+		// Proxy / gateway bodies never look like NetBox field errors.
+		{http.StatusBadRequest, `denied for "` + auth + `"`, "(body withheld)"},
+		{http.StatusProxyAuthRequired, `Basic realm="` + token[:12] + `"`, "(body withheld)"},
+		{http.StatusBadGateway, `<html>upstream said ` + base64.StdEncoding.EncodeToString([]byte(auth)) + `</html>`, "(body withheld)"},
+		{http.StatusInternalServerError, `{"error":"` + token + `","message":"boom"}`, "(body withheld)"},
+		{http.StatusBadRequest, `{"token":"` + token + `"}`, "(body withheld)"},
+		{http.StatusBadRequest, ``, "(body withheld)"},
+	}
+	for _, tc := range cases {
+		got := errorDetail(tc.status, []byte(tc.body), nil, auth)
+		if got != tc.want {
+			t.Fatalf("status %d body %q:\n got %s\nwant %s", tc.status, tc.body, got, tc.want)
+		}
+		if strings.Contains(strings.ToLower(got), strings.ToLower(token[:16])) {
+			t.Fatalf("token leaked for %q: %s", tc.body, got)
+		}
 	}
 }
